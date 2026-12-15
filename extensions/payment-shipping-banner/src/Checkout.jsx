@@ -228,7 +228,9 @@ function useCodCartSync({ codActive, surcharge, feeLine, attributes, instruction
         try {
           const result = await task();
           if (result?.type === "error") console.error("[cod-banner]", result.message);
-        } catch {}
+        } catch (error) {
+          console.error("[cod-banner]", error);
+        }
       }
     })();
   }, [codActive, surcharge, feeLine, attributes, instructions]);
