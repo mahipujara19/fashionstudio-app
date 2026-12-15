@@ -240,13 +240,28 @@ export async function createProduct(admin, shop, { title, descriptionHtml, vendo
 /* Shipping / COD rules                                                */
 /* ------------------------------------------------------------------ */
 
+const CART_TRANSFORM_QUERY = `#graphql
+  query CartTransformByFunction($handle: String!) {
+    cartTransforms(first: 10) {
+      nodes { id functionId }
+    }
+    app { handle }
+  }`;
+
 async function ensureCartTransform(admin, rule) {
   if (rule.cartTransformId) return;
   const data = await gql(admin, CART_TRANSFORM_CREATE, {
     functionHandle: COD_CART_TRANSFORM_HANDLE,
   });
   const { cartTransform, userErrors } = data.cartTransformCreate;
-  if (userErrors.some((e) => e.code === "FUNCTION_ALREADY_REGISTERED")) return;
+  if (userErrors.some((e) => e.code === "FUNCTION_ALREADY_REGISTERED")) {
+    const existing = await gql(admin, CART_TRANSFORM_QUERY, {
+      handle: COD_CART_TRANSFORM_HANDLE,
+    });
+    const match = existing.cartTransforms.nodes[0];
+    if (match) rule.cartTransformId = match.id;
+    return;
+  }
   assertNoUserErrors("cartTransformCreate", userErrors);
   rule.cartTransformId = cartTransform.id;
 }

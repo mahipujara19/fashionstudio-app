@@ -1,0 +1,71 @@
+{
+  "payload": {
+    "export": "cart-transform-run",
+    "target": "cart.transform.run",
+    "input": {
+      "shop": {
+        "codRules": {
+          "jsonValue": {
+            "enabled": true,
+            "codPercentage": 3,
+            "codKeyword": "Cash on Delivery",
+            "countryRates": {
+              "GB": 20,
+              "IN": 100,
+              "CA": 30
+            },
+            "codFeeVariantId": "gid://shopify/ProductVariant/999"
+          }
+        }
+      },
+      "localization": {
+        "country": {
+          "isoCode": "CA"
+        }
+      },
+      "cart": {
+        "codSelected": {
+          "value": "true"
+        },
+        "lines": [
+          {
+            "id": "gid://shopify/CartLine/1",
+            "quantity": 1,
+            "cost": {
+              "amountPerQuantity": {
+                "amount": "85"
+              },
+              "subtotalAmount": {
+                "amount": "85"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "id": "gid://shopify/ProductVariant/1",
+              "product": {
+                "title": "Classic Wool Overcoat"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "output": {
+      "operations": [
+        {
+          "lineUpdate": {
+            "cartLineId": "gid://shopify/CartLine/1",
+            "title": "Classic Wool Overcoat (incl. 3% Cash on Delivery surcharge)",
+            "price": {
+              "adjustment": {
+                "fixedPricePerUnit": {
+                  "amount": 87.55
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
