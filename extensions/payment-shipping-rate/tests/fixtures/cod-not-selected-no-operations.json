@@ -25,6 +25,7 @@
       },
       "cart": {
         "codSelected": null,
+        "codHeartbeat": null,
         "lines": [
           {
             "id": "gid://shopify/CartLine/1",

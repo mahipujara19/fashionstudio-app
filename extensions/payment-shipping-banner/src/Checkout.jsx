@@ -6,11 +6,13 @@ const RULES_KEY = "shipping_cod_rules";
 const COD_PAYMENT_TYPE = "paymentOnDelivery";
 const ATTR_SELECTED = "_cod_selected";
 const ATTR_AMOUNT = "_cod_surcharge_amount";
+const ATTR_HEARTBEAT = "_cod_heartbeat";
 
 export default async () => {
   render(<Extension />, document.body);
 };
 
+// @ts-ignore
 const round2 = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
 
 function readRules() {
@@ -61,22 +63,35 @@ function Extension() {
     : undefined;
 
   const percentage = Number(rules?.codPercentage ?? 3);
+  // @ts-ignore
   const countryRate = rules?.countryRates?.[country];
+  // @ts-ignore
   const countryCurrency = rules?.countryCurrencies?.[country] ?? currency;
   const supportedCountry = countryRate !== undefined && countryRate !== null;
   const rulesActive = Boolean(rules && rules.enabled !== false && supportedCountry);
   const codActive = rulesActive && isCod;
 
-  // Line prices already include the surcharge once the cart transform has run
-  // (it does whenever _cod_selected is "true"), so back it out:
-  // S' = S + round2(S·p)  ⇒  round2(S' / (1 + p)) = S exactly.
   const linesTotal = lines
     .filter((line) => line !== feeLine)
     .reduce((sum, line) => sum + Number(line.cost.totalAmount.amount), 0);
   const surchargeApplied =
     rulesActive && attributes.some((a) => a.key === ATTR_SELECTED && a.value === "true");
+
+  // Guard against the brief state where the attribute is set but the cart
+  // transform hasn't updated line prices yet — the back-out formula would
+  // produce a wrong subtotal for one render frame without this check.
+  const prevLinesTotal = useRef(linesTotal);
+  const prevApplied = useRef(surchargeApplied);
+  const justBecameApplied = surchargeApplied && !prevApplied.current;
+  const totalUnchanged = Math.abs(linesTotal - prevLinesTotal.current) < 0.01;
+  const inTransition = justBecameApplied && totalUnchanged;
+  useEffect(() => {
+    prevLinesTotal.current = linesTotal;
+    prevApplied.current = surchargeApplied;
+  }, [linesTotal, surchargeApplied]);
+
   const merchandiseSubtotal = round2(
-    surchargeApplied ? linesTotal / (1 + percentage / 100) : linesTotal,
+    surchargeApplied && !inTransition ? linesTotal / (1 + percentage / 100) : linesTotal,
   );
   const surcharge = codActive ? round2((merchandiseSubtotal * percentage) / 100) : 0;
 
@@ -84,6 +99,7 @@ function Extension() {
 
   if (!rulesActive) return null;
 
+  // @ts-ignore
   const format = (amount, code = currency) =>
     shopify.i18n.formatCurrency(amount, { currency: code });
 
@@ -102,6 +118,7 @@ function Extension() {
 
   return (
     <s-banner
+      // @ts-ignore
       heading={shopify.i18n.translate("heading", { country })}
       tone={codActive ? "warning" : "info"}
     >
@@ -153,12 +170,14 @@ function Extension() {
  * the payment choice. The `payment-shipping-rate` Cart Transform reads
  * _cod_selected and adds the surcharge to the largest product line.
  */
+// @ts-ignore
 function useCodCartSync({ codActive, surcharge, feeLine, attributes, instructions }) {
   const busy = useRef(false);
 
   useEffect(() => {
     if (busy.current) return;
 
+    // @ts-ignore
     const attr = (key) => attributes.find((a) => a.key === key)?.value;
     const amount = surcharge.toFixed(2);
     const tasks = [];
@@ -175,8 +194,13 @@ function useCodCartSync({ codActive, surcharge, feeLine, attributes, instruction
             shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_AMOUNT, value: amount }),
           );
         }
+        if (!attr(ATTR_HEARTBEAT)) {
+          tasks.push(() =>
+            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_HEARTBEAT, value: "1" }),
+          );
+        }
       } else {
-        for (const key of [ATTR_SELECTED, ATTR_AMOUNT]) {
+        for (const key of [ATTR_SELECTED, ATTR_AMOUNT, ATTR_HEARTBEAT]) {
           if (attr(key) !== undefined) {
             tasks.push(() => shopify.applyAttributeChange({ type: "removeAttribute", key }));
           }

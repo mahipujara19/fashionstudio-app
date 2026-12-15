@@ -71,6 +71,7 @@ export function cartTransformRun(input) {
   const codActive =
     rules.enabled !== false &&
     input.cart.codSelected?.value === "true" &&
+    Boolean(input.cart.codHeartbeat?.value) &&
     Boolean(rules.countryRates && country in rules.countryRates);
 
   const productLines = input.cart.lines.filter(
