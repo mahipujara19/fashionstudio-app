@@ -103,16 +103,9 @@ function Extension() {
   const format = (amount, code = currency) =>
     shopify.i18n.formatCurrency(amount, { currency: code });
 
-  // Prefer the live delivery option price (already in checkout currency);
-  // fall back to the configured Market base rate.
   const activeOption = readActiveDeliveryOption();
-  // Pickup options carry no price; only shipping / local delivery options do.
-  const liveShipping =
-    activeOption && "costAfterDiscounts" in activeOption
-      ? activeOption.costAfterDiscounts
-      : undefined;
-  const baseAmount = liveShipping ? Number(liveShipping.amount) : Number(countryRate);
-  const baseCurrency = liveShipping ? liveShipping.currencyCode : countryCurrency;
+  const baseAmount = Number(countryRate);
+  const baseCurrency = countryCurrency;
   const baseLabel = activeOption?.title ?? shopify.i18n.translate("baseShipping");
   const sameCurrency = baseCurrency === currency;
 
@@ -172,17 +165,17 @@ function Extension() {
  */
 // @ts-ignore
 function useCodCartSync({ codActive, surcharge, feeLine, attributes, instructions }) {
-  const busy = useRef(false);
+  const generationRef = useRef(0);
 
   useEffect(() => {
-    if (busy.current) return;
+    const gen = ++generationRef.current;
 
     // @ts-ignore
     const attr = (key) => attributes.find((a) => a.key === key)?.value;
     const amount = surcharge.toFixed(2);
     const tasks = [];
 
-    if (instructions.attributes.canUpdateAttributes) {
+    if (instructions.attributes?.canUpdateAttributes) {
       if (codActive) {
         if (attr(ATTR_SELECTED) !== "true") {
           tasks.push(() =>
@@ -200,10 +193,23 @@ function useCodCartSync({ codActive, surcharge, feeLine, attributes, instruction
           );
         }
       } else {
-        for (const key of [ATTR_SELECTED, ATTR_AMOUNT, ATTR_HEARTBEAT]) {
-          if (attr(key) !== undefined) {
-            tasks.push(() => shopify.applyAttributeChange({ type: "removeAttribute", key }));
-          }
+        // Only remove attributes that actually exist on the backend.
+        // Use updateAttribute to "" instead of removeAttribute to avoid
+        // "no attribute with specified key found" errors on stale state.
+        if (attr(ATTR_SELECTED) !== undefined) {
+          tasks.push(() =>
+            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_SELECTED, value: "" }),
+          );
+        }
+        if (attr(ATTR_AMOUNT) !== undefined) {
+          tasks.push(() =>
+            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_AMOUNT, value: "" }),
+          );
+        }
+        if (attr(ATTR_HEARTBEAT) !== undefined) {
+          tasks.push(() =>
+            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_HEARTBEAT, value: "" }),
+          );
         }
       }
     }
@@ -216,14 +222,14 @@ function useCodCartSync({ codActive, surcharge, feeLine, attributes, instruction
     }
 
     if (tasks.length === 0) return;
-    busy.current = true;
     (async () => {
       for (const task of tasks) {
-        const result = await task();
-        if (result?.type === "error") console.error("[cod-banner]", result.message);
+        if (gen !== generationRef.current) return;
+        try {
+          const result = await task();
+          if (result?.type === "error") console.error("[cod-banner]", result.message);
+        } catch {}
       }
-    })().finally(() => {
-      busy.current = false;
-    });
+    })();
   }, [codActive, surcharge, feeLine, attributes, instructions]);
 }

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import mongoose from "mongoose";
-import { DEFAULT_COUNTRY_RATES, SUPPORTED_MARKETS } from "./markets";
+import { DEFAULT_COUNTRY_RATES, SUPPORTED_MARKETS } from "./markets.js";
 
 export { DEFAULT_COUNTRY_RATES, SUPPORTED_MARKETS };
 
@@ -34,30 +34,6 @@ export async function connectMongo() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Product: mirror of Shopify products (Admin GraphQL sync + webhooks) */
-/* ------------------------------------------------------------------ */
-
-const productSchema = new mongoose.Schema(
-  {
-    shop: { type: String, required: true, index: true },
-    shopifyId: { type: String, required: true }, // gid://shopify/Product/...
-    title: { type: String, required: true },
-    handle: String,
-    status: { type: String, enum: ["ACTIVE", "DRAFT", "ARCHIVED", "UNLISTED"], default: "DRAFT" },
-    vendor: String,
-    productType: String,
-    price: String, // first variant price, shop currency
-    variantId: String,
-    imageUrl: String,
-    published: { type: Boolean, default: false },
-    shopifyUpdatedAt: Date,
-    source: { type: String, enum: ["app", "sync", "webhook"], default: "sync" },
-  },
-  { timestamps: true },
-);
-productSchema.index({ shop: 1, shopifyId: 1 }, { unique: true });
-
-/* ------------------------------------------------------------------ */
 /* ShippingCodRule: one document per shop                              */
 /* ------------------------------------------------------------------ */
 
@@ -66,6 +42,25 @@ const countryRatesSchema = new mongoose.Schema(
     GB: { type: Number, default: DEFAULT_COUNTRY_RATES.GB, min: 0 },
     IN: { type: Number, default: DEFAULT_COUNTRY_RATES.IN, min: 0 },
     CA: { type: Number, default: DEFAULT_COUNTRY_RATES.CA, min: 0 },
+  },
+  { _id: false },
+);
+
+const shippingTargetSchema = new mongoose.Schema(
+  {
+    marketId: String,
+    optionId: String,
+    rateGroupId: String,
+    currency: String,
+  },
+  { _id: false },
+);
+
+const shippingTargetsSchema = new mongoose.Schema(
+  {
+    GB: { type: shippingTargetSchema, default: undefined },
+    IN: { type: shippingTargetSchema, default: undefined },
+    CA: { type: shippingTargetSchema, default: undefined },
   },
   { _id: false },
 );
@@ -81,6 +76,10 @@ const shippingCodRuleSchema = new mongoose.Schema(
     codFeeProductId: String,
     codFeeVariantId: String,
     cartTransformId: String,
+    marketDrivenShipping: Boolean,
+    shippingTargets: { type: shippingTargetsSchema, default: () => ({}) },
+    shippingSyncedAt: Date,
+    shippingHash: String,
     metafieldSyncedAt: Date,
     // Fingerprint of the config last written to Shopify; a mismatch means the
     // document was edited (in the app or directly in MongoDB) and needs a sync.
@@ -110,7 +109,11 @@ shippingCodRuleSchema.methods.toConfig = function toConfig() {
   const countryCurrencies = {};
   for (const code of Object.keys(SUPPORTED_MARKETS)) {
     countryRates[code] = validNumber(this.countryRates?.[code], DEFAULT_COUNTRY_RATES[code]);
-    countryCurrencies[code] = SUPPORTED_MARKETS[code].currency;
+    const targetCurrency = this.shippingTargets?.[code]?.currency;
+    countryCurrencies[code] =
+      typeof targetCurrency === "string" && targetCurrency
+        ? targetCurrency
+        : SUPPORTED_MARKETS[code].currency;
   }
   const keyword = typeof this.codKeyword === "string" ? this.codKeyword.trim() : "";
   return {
@@ -125,6 +128,19 @@ shippingCodRuleSchema.methods.toConfig = function toConfig() {
 
 shippingCodRuleSchema.methods.configHash = function configHash() {
   return createHash("sha256").update(JSON.stringify(this.toConfig())).digest("hex");
+};
+
+/** The Shopify shipping values that must stay in sync with the merchant config. */
+shippingCodRuleSchema.methods.shippingConfigHash = function shippingConfigHash() {
+  const config = this.toConfig();
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        countryRates: config.countryRates,
+        countryCurrencies: config.countryCurrencies,
+      }),
+    )
+    .digest("hex");
 };
 
 /** The JSON written to the $app:shipping_cod_rules shop metafield. */
@@ -145,7 +161,6 @@ const webhookEventSchema = new mongoose.Schema({
   receivedAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
 });
 
-export const Product = mongoose.models.Product ?? mongoose.model("Product", productSchema);
 export const ShippingCodRule =
   mongoose.models.ShippingCodRule ?? mongoose.model("ShippingCodRule", shippingCodRuleSchema);
 export const WebhookEvent =

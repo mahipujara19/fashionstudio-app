@@ -1,8 +1,5 @@
-import {
-  connectMongo,
-  getOrCreateRule,
-  Product,
-} from "./db.mongo.server";
+import { getOrCreateRule } from "./db.mongo.server.js";
+import { SUPPORTED_MARKETS } from "./markets.js";
 
 /** Function handle of extensions/payment-shipping-rate (cart transform). */
 export const COD_CART_TRANSFORM_HANDLE = "payment-shipping-rate";
@@ -15,45 +12,77 @@ export const COD_RULES_KEY = "shipping_cod_rules";
 
 const CONTEXT_QUERY = `#graphql
   query CodAppContext {
-    shop { id currencyCode }
-    publications(first: 25) { nodes { id catalog { title } } }
+    shop { id }
   }`;
 
-const PRODUCTS_PAGE_QUERY = `#graphql
-  query ProductsPage($cursor: String) {
-    products(first: 100, after: $cursor, sortKey: UPDATED_AT, reverse: true) {
-      pageInfo { hasNextPage endCursor }
+const SHIPPING_CONFIGURATION_QUERY = `#graphql
+  query ShippingConfiguration {
+    shop {
+      features {
+        marketDrivenShipping
+      }
+    }
+    markets(first: 10) {
       nodes {
-        id title handle status vendor productType updatedAt
-        featuredMedia { preview { image { url } } }
-        variants(first: 1) { nodes { id price } }
+        id
+        name
+        conditions {
+          regionsCondition {
+            regions(first: 10) {
+              nodes {
+                __typename
+                ... on MarketRegionCountry {
+                  countryCode: code
+                }
+              }
+            }
+          }
+        }
+        delivery {
+          shipping {
+            isEnabled
+            optionDefinitions(first: 5) {
+              nodes {
+                __typename
+                id
+                ... on DeliveryFlatRateOptionDefinition {
+                  name
+                  currency
+                  rateGroups(first: 5) {
+                    nodes {
+                      id
+                      conditions {
+                        collectionsCount { count }
+                      }
+                      rate {
+                        price {
+                          amount
+                          currencyCode
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }`;
 
-const PRODUCT_CREATE = `#graphql
-  mutation CreateProduct($product: ProductCreateInput!) {
-    productCreate(product: $product) {
-      product {
-        id title handle status vendor productType updatedAt
-        variants(first: 1) { nodes { id price } }
+const MARKET_SHIPPING_UPDATE = `#graphql
+  mutation UpdateMarketShipping($id: ID!, $input: MarketUpdateInput!) {
+    marketUpdate(id: $id, input: $input) {
+      market {
+        id
+        handle
       }
-      userErrors { field message }
-    }
-  }`;
-
-const VARIANTS_UPDATE = `#graphql
-  mutation UpdateDefaultVariant($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-    productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-      productVariants { id price }
-      userErrors { field message }
-    }
-  }`;
-
-const PUBLISH = `#graphql
-  mutation PublishProduct($id: ID!, $input: [PublicationInput!]!) {
-    publishablePublish(id: $id, input: $input) {
-      userErrors { field message }
+      userErrors {
+        field
+        message
+        code
+      }
     }
   }`;
 
@@ -95,145 +124,152 @@ function assertNoUserErrors(operation, userErrors) {
 
 async function getContext(admin) {
   const data = await gql(admin, CONTEXT_QUERY);
-  // The Online Store channel's catalog title looks like
-  // "Channel Catalog 350779212055 for Online Store" (or just "Online Store").
-  const onlineStore = data.publications.nodes.find((p) =>
-    /(^|\bfor )Online Store$/.test(p.catalog?.title ?? ""),
+  return { shopId: data.shop.id };
+}
+
+function shippingError(message) {
+  return new ShopifyUserError("shipping configuration", [{ message }]);
+}
+
+function findMarketForCountry(markets, countryCode) {
+  return markets.find((market) =>
+    market.conditions?.regionsCondition?.regions?.nodes?.some(
+      (region) =>
+        region.__typename === "MarketRegionCountry" && region.countryCode === countryCode,
+    ),
   );
-  return { shopId: data.shop.id, currencyCode: data.shop.currencyCode, onlineStoreId: onlineStore?.id };
 }
 
-/* ------------------------------------------------------------------ */
-/* Products                                                            */
-/* ------------------------------------------------------------------ */
+function findFlatRateOption(market, countryCode) {
+  const options =
+    market.delivery?.shipping?.optionDefinitions?.nodes?.filter(
+      (option) => option.__typename === "DeliveryFlatRateOptionDefinition",
+    ) ?? [];
+  const expectedName = SUPPORTED_MARKETS[countryCode].rateName;
+  const named = options.filter((option) => option.name === expectedName);
+  const candidates = named.length > 0 ? named : options;
 
-/** Normalises an Admin GraphQL product node. */
-function fromGraphql(node) {
-  const variant = node.variants?.nodes?.[0];
-  return {
-    shopifyId: node.id,
-    title: node.title,
-    handle: node.handle,
-    status: node.status,
-    vendor: node.vendor,
-    productType: node.productType,
-    price: variant?.price,
-    variantId: variant?.id,
-    imageUrl: node.featuredMedia?.preview?.image?.url,
-    shopifyUpdatedAt: node.updatedAt,
-  };
-}
-
-/** Normalises a products/create|update webhook payload (REST shape). */
-export function fromWebhookPayload(payload) {
-  const variant = payload.variants?.[0];
-  return {
-    shopifyId: payload.admin_graphql_api_id,
-    title: payload.title,
-    handle: payload.handle,
-    status: String(payload.status || "draft").toUpperCase(),
-    vendor: payload.vendor,
-    productType: payload.product_type,
-    price: variant?.price,
-    variantId: variant?.admin_graphql_api_id,
-    imageUrl: payload.image?.src ?? payload.images?.[0]?.src,
-    shopifyUpdatedAt: payload.updated_at,
-    published: Boolean(payload.published_at),
-  };
-}
-
-/**
- * Upserts a product, ignoring stale updates (webhooks can arrive out of order).
- */
-export async function upsertProduct(shop, product, source) {
-  await connectMongo();
-  const incomingAt = product.shopifyUpdatedAt ? new Date(product.shopifyUpdatedAt) : null;
-  const existing = await Product.findOne({ shop, shopifyId: product.shopifyId }).lean();
-  if (existing?.shopifyUpdatedAt && incomingAt && incomingAt < existing.shopifyUpdatedAt) {
-    return existing;
+  if (candidates.length !== 1) {
+    const names = candidates.map((option) => option.name).join(", ") || "none";
+    throw shippingError(
+      `${market.name} has ${candidates.length} matching flat-rate shipping options (${names}). ` +
+        `Configure one unconditioned "${expectedName}" option before saving.`,
+    );
   }
-  return Product.findOneAndUpdate(
-    { shop, shopifyId: product.shopifyId },
-    { $set: { ...product, shop, source } },
-    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
-  );
+
+  return candidates[0];
 }
 
-const PRODUCTS_COUNT_QUERY = `#graphql
-  query ProductsCount {
-    productsCount(limit: null) { count precision }
-  }`;
+function findUnconditionedRateGroup(option, marketName) {
+  const groups = option.rateGroups?.nodes ?? [];
+  const candidates = groups.filter((group) => {
+    const count = group.conditions?.collectionsCount?.count;
+    return count === undefined || count === null || count === 0;
+  });
 
-/** Compares the Shopify product count with the MongoDB mirror. */
-export async function getProductSyncStatus(admin, shop) {
-  await connectMongo();
-  const [data, mongo] = await Promise.all([
-    gql(admin, PRODUCTS_COUNT_QUERY),
-    Product.countDocuments({ shop }),
-  ]);
-  const shopify = data.productsCount.count;
-  return { shopify, mongo, inSync: shopify === mongo };
+  if (candidates.length !== 1) {
+    throw shippingError(
+      `${marketName} shipping option "${option.name}" must have exactly one ` +
+        "all-products flat-rate group.",
+    );
+  }
+
+  return candidates[0];
 }
 
-export async function syncAllProducts(admin, shop) {
-  let cursor = null;
-  const seen = [];
-  do {
-    const data = await gql(admin, PRODUCTS_PAGE_QUERY, { cursor });
-    const page = data.products;
-    for (const node of page.nodes) {
-      await upsertProduct(shop, fromGraphql(node), "sync");
-      seen.push(node.id);
+export function buildShippingTargets(data) {
+  if (!data.shop.features.marketDrivenShipping) {
+    throw shippingError(
+      "This shop uses legacy delivery profiles. Market-driven shipping must be enabled before this app can manage shipping rates.",
+    );
+  }
+
+  const targets = {};
+  for (const countryCode of Object.keys(SUPPORTED_MARKETS)) {
+    const market = findMarketForCountry(data.markets.nodes, countryCode);
+    if (!market) {
+      throw shippingError(`No Shopify market includes ${countryCode}.`);
     }
-    cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
-  } while (cursor);
-  // Drop products that no longer exist in Shopify.
-  await Product.deleteMany({ shop, shopifyId: { $nin: seen } });
-  return seen.length;
-}
+    if (!market.delivery?.shipping?.isEnabled) {
+      throw shippingError(`${market.name} shipping is disabled.`);
+    }
 
-async function publishToOnlineStore(admin, productId, onlineStoreId) {
-  if (!onlineStoreId) {
-    throw new ShopifyUserError("publishablePublish", [
-      { message: "Online Store sales channel not found, so the product can't be published" },
-    ]);
+    const option = findFlatRateOption(market, countryCode);
+    const rateGroup = findUnconditionedRateGroup(option, market.name);
+    targets[countryCode] = {
+      marketId: market.id,
+      optionId: option.id,
+      rateGroupId: rateGroup.id,
+      currency: option.currency,
+    };
   }
-  const data = await gql(admin, PUBLISH, {
-    id: productId,
-    input: [{ publicationId: onlineStoreId }],
-  });
-  assertNoUserErrors("publishablePublish", data.publishablePublish.userErrors);
-  return true;
+  return targets;
 }
 
-/**
- * Creates a product in Shopify, sets its price, and publishes it to the
- * Online Store when it is ACTIVE. Mirrors the result to MongoDB.
- */
-export async function createProduct(admin, shop, { title, descriptionHtml, vendor, productType, price, status }) {
-  const created = await gql(admin, PRODUCT_CREATE, {
-    product: { title, descriptionHtml, vendor, productType, status },
-  });
-  assertNoUserErrors("productCreate", created.productCreate.userErrors);
-  const product = created.productCreate.product;
-  const variantId = product.variants.nodes[0]?.id;
+export function buildMarketShippingUpdate(target, amount) {
+  return {
+    delivery: {
+      shipping: {
+        optionDefinitionsToUpdate: [
+          {
+            flatRate: {
+              id: target.optionId,
+              rateGroupsToUpdate: [
+                {
+                  id: target.rateGroupId,
+                  rate: {
+                    price: {
+                      amount: String(amount),
+                      currencyCode: target.currency,
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+  };
+}
 
-  if (variantId && price !== undefined && price !== "") {
-    const updated = await gql(admin, VARIANTS_UPDATE, {
-      productId: product.id,
-      variants: [{ id: variantId, price: String(price) }],
+async function ensureShippingTargets(admin, rule) {
+  const data = await gql(admin, SHIPPING_CONFIGURATION_QUERY);
+  const targets = buildShippingTargets(data);
+  rule.marketDrivenShipping = true;
+  rule.shippingTargets = targets;
+  await rule.save();
+  return targets;
+}
+
+async function syncShippingRatesToShopify(admin, rule) {
+  const config = rule.toConfig();
+  const targets =
+    Object.values(rule.shippingTargets ?? {}).every(
+      (target) => target?.marketId && target?.optionId && target?.rateGroupId && target?.currency,
+    )
+      ? rule.shippingTargets
+      : await ensureShippingTargets(admin, rule);
+
+  for (const countryCode of Object.keys(SUPPORTED_MARKETS)) {
+    const target = targets[countryCode];
+    const expectedCurrency = SUPPORTED_MARKETS[countryCode].currency;
+    if (target.currency !== expectedCurrency) {
+      throw shippingError(
+        `${countryCode} shipping uses ${target.currency}, but this app expects ${expectedCurrency}.`,
+      );
+    }
+
+    const data = await gql(admin, MARKET_SHIPPING_UPDATE, {
+      id: target.marketId,
+      input: buildMarketShippingUpdate(target, config.countryRates[countryCode]),
     });
-    assertNoUserErrors("productVariantsBulkUpdate", updated.productVariantsBulkUpdate.userErrors);
-    product.variants.nodes[0].price = updated.productVariantsBulkUpdate.productVariants[0].price;
+    assertNoUserErrors("marketUpdate", data.marketUpdate.userErrors);
   }
 
-  let published = false;
-  if (product.status === "ACTIVE") {
-    const { onlineStoreId } = await getContext(admin);
-    published = await publishToOnlineStore(admin, product.id, onlineStoreId);
-  }
-
-  return upsertProduct(shop, { ...fromGraphql(product), published }, "app");
+  rule.shippingSyncedAt = new Date();
+  rule.shippingHash = rule.shippingConfigHash();
+  await rule.save();
 }
 
 /* ------------------------------------------------------------------ */
@@ -273,6 +309,7 @@ async function ensureCartTransform(admin, rule) {
  */
 async function syncRuleToShopify(admin, rule) {
   const { shopId } = await getContext(admin);
+  await syncShippingRatesToShopify(admin, rule);
   await ensureCartTransform(admin, rule);
 
   const data = await gql(admin, METAFIELDS_SET, {
@@ -312,7 +349,11 @@ export async function saveRulesAndSync(admin, shop, input) {
  */
 export async function ensureRulesSynced(admin, shop) {
   const rule = await getOrCreateRule(shop);
-  const needsSync = !rule.metafieldSyncedAt || rule.metafieldHash !== rule.configHash();
+  const needsSync =
+    !rule.metafieldSyncedAt ||
+    rule.metafieldHash !== rule.configHash() ||
+    !rule.shippingSyncedAt ||
+    rule.shippingHash !== rule.shippingConfigHash();
   if (!needsSync) return { rule, synced: false };
   await syncRuleToShopify(admin, rule);
   return { rule, synced: true };

@@ -7,10 +7,8 @@ import { getOrCreateRule } from "../db.mongo.server";
 import { SUPPORTED_MARKETS } from "../markets";
 import {
   ensureRulesSynced,
-  getProductSyncStatus,
   saveRulesAndSync,
   ShopifyUserError,
-  syncAllProducts,
 } from "../shopify-sync.server";
 
 const CURRENCY_SYMBOL = { GBP: "£", INR: "₹", CAD: "$" };
@@ -32,7 +30,6 @@ export const loader = async ({ request }) => {
     autoSync.error = error instanceof ShopifyUserError ? error.message : "Couldn't sync rules to Shopify";
   }
 
-  const productSync = await getProductSyncStatus(admin, shop);
   const config = rule.toConfig(); // stored values with defaults filled in
 
   return {
@@ -42,10 +39,10 @@ export const loader = async ({ request }) => {
       codKeyword: config.codKeyword,
       countryRates: config.countryRates,
       cartTransformRegistered: Boolean(rule.cartTransformId),
+      shippingSyncedAt: rule.shippingSyncedAt?.toISOString() ?? null,
       metafieldSyncedAt: rule.metafieldSyncedAt?.toISOString() ?? null,
     },
     autoSync,
-    productSync,
   };
 };
 
@@ -93,15 +90,12 @@ export const action = async ({ request }) => {
       return { ok: true, intent, message: "Shipping & COD rules saved and synced to checkout" };
     }
 
-    if (intent === "syncProducts") {
-      const count = await syncAllProducts(admin, shop);
-      return { ok: true, intent, message: `Synced ${count} products from Shopify` };
-    }
-
     return { ok: false, intent, errors: { form: "Unknown action" } };
   } catch (error) {
     console.error(`[app._index] ${intent} failed`, error);
-    const message = error instanceof ShopifyUserError ? error.message : "Something went wrong. Try again.";
+    const message = error instanceof ShopifyUserError
+      ? error.message
+      : error?.message || "Something went wrong. Try again.";
     return { ok: false, intent, errors: { form: message } };
   }
 };
@@ -109,10 +103,9 @@ export const action = async ({ request }) => {
 /* ------------------------------------------------------------------ */
 
 export default function Index() {
-  const { rule, autoSync, productSync } = useLoaderData();
+  const { rule, autoSync } = useLoaderData();
   const shopify = useAppBridge();
   const rulesFetcher = useFetcher();
-  const syncFetcher = useFetcher();
 
   const [rates, setRates] = useState(rule.countryRates);
   const [codPercentage, setCodPercentage] = useState(String(rule.codPercentage));
@@ -124,14 +117,12 @@ export default function Index() {
   }, [autoSync.synced, shopify]);
 
   useEffect(() => {
-    for (const fetcher of [rulesFetcher, syncFetcher]) {
-      const data = fetcher.data;
-      if (fetcher.state !== "idle" || !data) continue;
-      if (data.ok) shopify.toast.show(data.message);
-      else if (data.errors?.form) shopify.toast.show(data.errors.form, { isError: true });
-    }
+    const data = rulesFetcher.data;
+    if (rulesFetcher.state !== "idle" || !data) return;
+    if (data.ok) shopify.toast.show(data.message);
+    else if (data.errors?.form) shopify.toast.show(data.errors.form, { isError: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rulesFetcher.state, syncFetcher.state]);
+  }, [rulesFetcher.state]);
 
   const rulesErrors = (!rulesFetcher.data?.ok && rulesFetcher.data?.errors) || {};
   const busy = (f) => f.state !== "idle";
@@ -187,7 +178,7 @@ export default function Index() {
               prefix={CURRENCY_SYMBOL[market.currency]}
               suffix={market.currency}
               error={rulesErrors[`rate_${code}`]}
-              onInput={(e) => setRates((r) => ({ ...r, [code]: e.currentTarget.value }))}
+              onInput={(e) => { const v = e.currentTarget.value; setRates((r) => ({ ...r, [code]: v })); }}
             />
           ))}
         </s-stack>
@@ -226,30 +217,14 @@ export default function Index() {
         </s-stack>
       </s-section>
 
-      <s-section heading="Products">
-        <s-stack direction="inline" gap="base" alignItems="center">
-          {productSync.inSync ? (
-            <s-badge tone="success" icon="check-circle">
-              In sync · {productSync.shopify} products
-            </s-badge>
-          ) : (
-            <>
-              <s-badge tone="warning">
-                Out of sync · Shopify {productSync.shopify}, app {productSync.mongo}
-              </s-badge>
-              <s-button
-                onClick={() => syncFetcher.submit({ intent: "syncProducts" }, { method: "POST" })}
-                {...(busy(syncFetcher) ? { loading: true } : {})}
-              >
-                Sync now
-              </s-button>
-            </>
-          )}
-        </s-stack>
-      </s-section>
-
       <s-section slot="aside" heading="Checkout sync status">
         <s-stack direction="block" gap="small">
+          <s-text>
+            Shopify shipping rates:{" "}
+            {rule.shippingSyncedAt
+              ? `synced ${new Date(rule.shippingSyncedAt).toLocaleString()}`
+              : "not synced yet — save the rules"}
+          </s-text>
           <s-text>
             Shop metafield $app:shipping_cod_rules:{" "}
             {rule.metafieldSyncedAt
