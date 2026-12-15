@@ -1,0 +1,21 @@
+api_version = "2026-10"
+
+[[extensions]]
+name = "t:name"
+handle = "payment-shipping-rate"
+type = "function"
+uid = "de973b67-1cb6-3bf2-1a3c-03cea4ce1fc78444f085"
+description = "t:description"
+
+  [[extensions.targeting]]
+  target = "cart.transform.run"
+  input_query = "src/run.graphql"
+  export = "cart-transform-run"
+
+  [extensions.build]
+  command = ""
+  path = "dist/function.wasm"
+
+  [extensions.ui.paths]
+  create = "/"
+  details = "/"

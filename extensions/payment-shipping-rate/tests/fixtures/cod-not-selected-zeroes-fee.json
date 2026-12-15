@@ -1,0 +1,78 @@
+{
+  "payload": {
+    "export": "cart-transform-run",
+    "target": "cart.transform.run",
+    "input": {
+      "shop": {
+        "codRules": {
+          "jsonValue": {
+            "enabled": true,
+            "codPercentage": 3,
+            "codKeyword": "Cash on Delivery",
+            "countryRates": {
+              "GB": 20,
+              "IN": 100,
+              "CA": 30
+            },
+            "codFeeVariantId": "gid://shopify/ProductVariant/999"
+          }
+        }
+      },
+      "localization": {
+        "country": {
+          "isoCode": "GB"
+        }
+      },
+      "cart": {
+        "codSelected": null,
+        "lines": [
+          {
+            "id": "gid://shopify/CartLine/1",
+            "quantity": 2,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "1500.0",
+                "currencyCode": "GBP"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "id": "gid://shopify/ProductVariant/1"
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/2",
+            "quantity": 1,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "0.0",
+                "currencyCode": "GBP"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "id": "gid://shopify/ProductVariant/999"
+            }
+          }
+        ]
+      }
+    },
+    "output": {
+      "operations": [
+        {
+          "lineUpdate": {
+            "cartLineId": "gid://shopify/CartLine/2",
+            "title": "Cash on Delivery surcharge (3%)",
+            "price": {
+              "adjustment": {
+                "fixedPricePerUnit": {
+                  "amount": 0
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

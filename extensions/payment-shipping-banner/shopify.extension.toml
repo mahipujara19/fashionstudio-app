@@ -1,0 +1,21 @@
+# Checkout UI extension: live country base shipping + COD surcharge banner.
+# https://shopify.dev/docs/api/checkout-ui-extensions/2026-10/configuration
+api_version = "2026-10"
+
+[[extensions]]
+name = "payment-shipping-banner"
+handle = "payment-shipping-banner"
+type = "ui_extension"
+uid = "57a88548-8d82-5a37-5ac8-8cb8f101ed2ce4f5b1c2"
+
+# Rules written by the app backend (app/routes/app._index.jsx) via metafieldsSet.
+[[extensions.metafields]]
+namespace = "$app"
+key = "shipping_cod_rules"
+owner_type = "SHOP"
+
+# Renders under the payment method list, so it can react to the buyer
+# choosing Cash on Delivery (payment option type `paymentOnDelivery`).
+[[extensions.targeting]]
+module = "./src/Checkout.jsx"
+target = "purchase.checkout.payment-method-list.render-after"

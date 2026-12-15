@@ -1,0 +1,8 @@
+{
+  "heading": "Shipping & handling for {{country}}",
+  "baseShipping": "Standard",
+  "countryBase": "Country base shipping ({{option}})",
+  "codSurcharge": "{{keyword}} surcharge ({{percentage}}% of {{subtotal}})",
+  "total": "Total shipping & handling",
+  "codHint": "Choosing {{keyword}} adds a {{percentage}}% surcharge on your cart value."
+}

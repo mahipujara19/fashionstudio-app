@@ -1,0 +1,33 @@
+query CartTransformRunInput {
+  shop {
+    codRules: metafield(namespace: "$app", key: "shipping_cod_rules") {
+      jsonValue
+    }
+  }
+  localization {
+    country {
+      isoCode
+    }
+  }
+  cart {
+    codSelected: attribute(key: "_cod_selected") {
+      value
+    }
+    lines {
+      id
+      quantity
+      cost {
+        subtotalAmount {
+          amount
+          currencyCode
+        }
+      }
+      merchandise {
+        __typename
+        ... on ProductVariant {
+          id
+        }
+      }
+    }
+  }
+}
