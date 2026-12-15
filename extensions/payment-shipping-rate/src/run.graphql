@@ -17,15 +17,20 @@ query CartTransformRunInput {
       id
       quantity
       cost {
+        amountPerQuantity {
+          amount
+        }
         subtotalAmount {
           amount
-          currencyCode
         }
       }
       merchandise {
         __typename
         ... on ProductVariant {
           id
+          product {
+            title
+          }
         }
       }
     }

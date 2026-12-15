@@ -3,26 +3,28 @@
 /**
  * COD surcharge Cart Transform (Shopify Plus — lineUpdate price adjustments).
  *
- * Shopify Functions cannot change the price of a shipping rate (Delivery
- * Customization can only rename/sort/hide), and no Function input exposes the
- * selected payment method. So the surcharge is applied like this:
+ * Shopify Functions cannot change a shipping rate's price, and no Function
+ * input exposes the selected payment method. So:
  *
- *  1. The checkout UI extension detects a `paymentOnDelivery` payment option,
- *     writes `_cod_selected = "true"` to cart attributes and adds one unit of
- *     the app's "Cash on Delivery surcharge" variant (config.codFeeVariantId).
- *  2. This function reprices that line to `codPercentage` % of the merchandise
- *     subtotal, in the buyer's presentment currency.
- *  3. If COD is not selected (or the rules are disabled), any stray fee line is
- *     repriced to 0 so the buyer is never charged by mistake.
+ *  1. The checkout UI extension detects a `paymentOnDelivery` payment option
+ *     and writes `_cod_selected = "true"` to cart attributes.
+ *  2. This function adds `codPercentage` % of the merchandise subtotal to the
+ *     largest product line (in the buyer's presentment currency) and labels
+ *     that line "incl. N% COD surcharge".
  *
- * The country base shipping rate itself (GB £20 / IN ₹100 / CA $30) is charged
- * by Shopify's own shipping rates for each Market, not by this function.
+ * The surcharge rides on an existing product line rather than a separate fee
+ * product, so it never depends on that product being published to the
+ * buyer's sales channel / Market.
+ *
+ * Lines of the legacy fee product (config.codFeeVariantId), if any are still in
+ * a cart, are priced at 0 so they never charge.
  */
 
 /**
  * @typedef {import("../generated/api").CartTransformRunInput} CartTransformRunInput
  * @typedef {import("../generated/api").CartTransformRunResult} CartTransformRunResult
  * @typedef {import("../generated/api").Operation} Operation
+ * @typedef {CartTransformRunInput["cart"]["lines"][number]} Line
  */
 
 /**
@@ -31,7 +33,7 @@
  *   codPercentage?: number,
  *   codKeyword?: string,
  *   countryRates?: Record<string, number>,
- *   codFeeVariantId?: string,
+ *   codFeeVariantId?: string | null,
  * }} CodRules
  */
 
@@ -48,15 +50,22 @@ const round2 = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
 export function cartTransformRun(input) {
   /** @type {CodRules | null | undefined} */
   const rules = input.shop.codRules?.jsonValue;
-  const feeVariantId = rules?.codFeeVariantId;
-  if (!rules || !feeVariantId) return NO_CHANGES;
+  if (!rules) return NO_CHANGES;
 
-  const isFeeLine = (/** @type {typeof input.cart.lines[number]} */ line) =>
+  const legacyFeeId = rules.codFeeVariantId;
+  /** @param {Line} line */
+  const isLegacyFee = (line) =>
+    Boolean(legacyFeeId) &&
     line.merchandise.__typename === "ProductVariant" &&
-    line.merchandise.id === feeVariantId;
+    line.merchandise.id === legacyFeeId;
 
-  const feeLines = input.cart.lines.filter(isFeeLine);
-  if (feeLines.length === 0) return NO_CHANGES;
+  /** @type {Operation[]} */
+  const operations = input.cart.lines.filter(isLegacyFee).map((line) => ({
+    lineUpdate: {
+      cartLineId: line.id,
+      price: { adjustment: { fixedPricePerUnit: { amount: 0 } } },
+    },
+  }));
 
   const country = input.localization.country.isoCode;
   const codActive =
@@ -64,29 +73,44 @@ export function cartTransformRun(input) {
     input.cart.codSelected?.value === "true" &&
     Boolean(rules.countryRates && country in rules.countryRates);
 
-  const merchandiseSubtotal = input.cart.lines
-    .filter((line) => !isFeeLine(line))
-    .reduce((sum, line) => sum + Number(line.cost.subtotalAmount.amount), 0);
+  const productLines = input.cart.lines.filter(
+    (line) => !isLegacyFee(line) && line.merchandise.__typename === "ProductVariant",
+  );
 
-  const percentage = Number(rules.codPercentage ?? 3);
-  const surcharge = codActive ? round2((merchandiseSubtotal * percentage) / 100) : 0;
-  const title = `${rules.codKeyword || "Cash on Delivery"} surcharge (${percentage}%)`;
+  if (codActive && productLines.length > 0) {
+    const subtotal = productLines.reduce(
+      (sum, line) => sum + Number(line.cost.subtotalAmount.amount),
+      0,
+    );
+    const percentage = Number(rules.codPercentage ?? 3);
+    const surcharge = round2((subtotal * percentage) / 100);
 
-  /** @type {Operation[]} */
-  const operations = feeLines.map((line, index) => ({
-    lineUpdate: {
-      cartLineId: line.id,
-      title,
-      price: {
-        adjustment: {
-          fixedPricePerUnit: {
-            // Charge the whole surcharge once, on the first fee line's first unit.
-            amount: index === 0 ? round2(surcharge / line.quantity) : 0,
+    if (surcharge > 0) {
+      // Largest line, so the per-unit share stays small; prefer quantity 1 on ties.
+      const target = productLines.reduce((best, line) => {
+        const a = Number(line.cost.subtotalAmount.amount);
+        const b = Number(best.cost.subtotalAmount.amount);
+        return a > b || (a === b && line.quantity < best.quantity) ? line : best;
+      });
+      const unitPrice = Number(target.cost.amountPerQuantity.amount);
+      const productTitle =
+        target.merchandise.__typename === "ProductVariant"
+          ? target.merchandise.product.title
+          : "";
+
+      operations.push({
+        lineUpdate: {
+          cartLineId: target.id,
+          title: `${productTitle} (incl. ${percentage}% ${rules.codKeyword || "Cash on Delivery"} surcharge)`,
+          price: {
+            adjustment: {
+              fixedPricePerUnit: { amount: round2(unitPrice + surcharge / target.quantity) },
+            },
           },
         },
-      },
-    },
-  }));
+      });
+    }
+  }
 
-  return { operations };
+  return operations.length > 0 ? { operations } : NO_CHANGES;
 }

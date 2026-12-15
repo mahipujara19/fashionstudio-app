@@ -42,7 +42,11 @@ function readActiveDeliveryOption() {
 
 function Extension() {
   const rules = readRules();
-  const country = shopify.shippingAddress?.value?.countryCode;
+  // Market country from Localization: unlike shippingAddress it needs no
+  // protected-customer-data access, and it matches what the cart transform reads.
+  const country =
+    shopify.localization.country.value?.isoCode ??
+    shopify.shippingAddress?.value?.countryCode;
   const isCod = shopify.selectedPaymentOptions.value.some(
     (option) => option.type === COD_PAYMENT_TYPE,
   );
@@ -56,30 +60,29 @@ function Extension() {
     ? lines.find((line) => line.merchandise.id === feeVariantId)
     : undefined;
 
-  // Merchandise subtotal, excluding the surcharge line itself.
-  const merchandiseSubtotal = round2(
-    lines
-      .filter((line) => line !== feeLine)
-      .reduce((sum, line) => sum + Number(line.cost.totalAmount.amount), 0),
-  );
-
   const percentage = Number(rules?.codPercentage ?? 3);
   const countryRate = rules?.countryRates?.[country];
   const countryCurrency = rules?.countryCurrencies?.[country] ?? currency;
   const supportedCountry = countryRate !== undefined && countryRate !== null;
-  const codActive = Boolean(rules?.enabled !== false && supportedCountry && isCod);
+  const rulesActive = Boolean(rules && rules.enabled !== false && supportedCountry);
+  const codActive = rulesActive && isCod;
+
+  // Line prices already include the surcharge once the cart transform has run
+  // (it does whenever _cod_selected is "true"), so back it out:
+  // S' = S + round2(S·p)  ⇒  round2(S' / (1 + p)) = S exactly.
+  const linesTotal = lines
+    .filter((line) => line !== feeLine)
+    .reduce((sum, line) => sum + Number(line.cost.totalAmount.amount), 0);
+  const surchargeApplied =
+    rulesActive && attributes.some((a) => a.key === ATTR_SELECTED && a.value === "true");
+  const merchandiseSubtotal = round2(
+    surchargeApplied ? linesTotal / (1 + percentage / 100) : linesTotal,
+  );
   const surcharge = codActive ? round2((merchandiseSubtotal * percentage) / 100) : 0;
 
-  useCodCartSync({
-    codActive,
-    surcharge,
-    feeVariantId,
-    feeLine,
-    attributes,
-    instructions,
-  });
+  useCodCartSync({ codActive, surcharge, feeLine, attributes, instructions });
 
-  if (!rules || rules.enabled === false || !supportedCountry) return null;
+  if (!rulesActive) return null;
 
   const format = (amount, code = currency) =>
     shopify.i18n.formatCurrency(amount, { currency: code });
@@ -146,17 +149,11 @@ function Extension() {
 }
 
 /**
- * Keeps cart attributes and the surcharge line in step with the payment choice.
- * The `payment-shipping-rate` Cart Transform prices the surcharge line.
+ * Keeps the _cod_selected / _cod_surcharge_amount cart attributes in step with
+ * the payment choice. The `payment-shipping-rate` Cart Transform reads
+ * _cod_selected and adds the surcharge to the largest product line.
  */
-function useCodCartSync({
-  codActive,
-  surcharge,
-  feeVariantId,
-  feeLine,
-  attributes,
-  instructions,
-}) {
+function useCodCartSync({ codActive, surcharge, feeLine, attributes, instructions }) {
   const busy = useRef(false);
 
   useEffect(() => {
@@ -187,16 +184,11 @@ function useCodCartSync({
       }
     }
 
-    if (feeVariantId) {
-      if (codActive && !feeLine && instructions.lines.canAddCartLine) {
-        tasks.push(() =>
-          shopify.applyCartLinesChange({ type: "addCartLine", merchandiseId: feeVariantId, quantity: 1 }),
-        );
-      } else if (!codActive && feeLine && instructions.lines.canRemoveCartLine) {
-        tasks.push(() =>
-          shopify.applyCartLinesChange({ type: "removeCartLine", id: feeLine.id, quantity: feeLine.quantity }),
-        );
-      }
+    // Legacy: the surcharge used to be a separate product line. Remove any.
+    if (feeLine && instructions.lines.canRemoveCartLine) {
+      tasks.push(() =>
+        shopify.applyCartLinesChange({ type: "removeCartLine", id: feeLine.id, quantity: feeLine.quantity }),
+      );
     }
 
     if (tasks.length === 0) return;
@@ -209,5 +201,5 @@ function useCodCartSync({
     })().finally(() => {
       busy.current = false;
     });
-  }, [codActive, surcharge, feeVariantId, feeLine, attributes, instructions]);
+  }, [codActive, surcharge, feeLine, attributes, instructions]);
 }

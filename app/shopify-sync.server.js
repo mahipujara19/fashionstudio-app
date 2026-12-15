@@ -95,8 +95,10 @@ function assertNoUserErrors(operation, userErrors) {
 
 async function getContext(admin) {
   const data = await gql(admin, CONTEXT_QUERY);
-  const onlineStore = data.publications.nodes.find(
-    (p) => p.catalog?.title === "Online Store",
+  // The Online Store channel's catalog title looks like
+  // "Channel Catalog 350779212055 for Online Store" (or just "Online Store").
+  const onlineStore = data.publications.nodes.find((p) =>
+    /(^|\bfor )Online Store$/.test(p.catalog?.title ?? ""),
   );
   return { shopId: data.shop.id, currencyCode: data.shop.currencyCode, onlineStoreId: onlineStore?.id };
 }
@@ -157,23 +159,45 @@ export async function upsertProduct(shop, product, source) {
   );
 }
 
+const PRODUCTS_COUNT_QUERY = `#graphql
+  query ProductsCount {
+    productsCount(limit: null) { count precision }
+  }`;
+
+/** Compares the Shopify product count with the MongoDB mirror. */
+export async function getProductSyncStatus(admin, shop) {
+  await connectMongo();
+  const [data, mongo] = await Promise.all([
+    gql(admin, PRODUCTS_COUNT_QUERY),
+    Product.countDocuments({ shop }),
+  ]);
+  const shopify = data.productsCount.count;
+  return { shopify, mongo, inSync: shopify === mongo };
+}
+
 export async function syncAllProducts(admin, shop) {
   let cursor = null;
-  let count = 0;
+  const seen = [];
   do {
     const data = await gql(admin, PRODUCTS_PAGE_QUERY, { cursor });
     const page = data.products;
     for (const node of page.nodes) {
       await upsertProduct(shop, fromGraphql(node), "sync");
-      count += 1;
+      seen.push(node.id);
     }
     cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
   } while (cursor);
-  return count;
+  // Drop products that no longer exist in Shopify.
+  await Product.deleteMany({ shop, shopifyId: { $nin: seen } });
+  return seen.length;
 }
 
 async function publishToOnlineStore(admin, productId, onlineStoreId) {
-  if (!onlineStoreId) return false;
+  if (!onlineStoreId) {
+    throw new ShopifyUserError("publishablePublish", [
+      { message: "Online Store sales channel not found, so the product can't be published" },
+    ]);
+  }
   const data = await gql(admin, PUBLISH, {
     id: productId,
     input: [{ publicationId: onlineStoreId }],
@@ -216,49 +240,6 @@ export async function createProduct(admin, shop, { title, descriptionHtml, vendo
 /* Shipping / COD rules                                                */
 /* ------------------------------------------------------------------ */
 
-/**
- * The cart transform reprices this hidden, non-shippable, untaxed £0 variant
- * to the COD surcharge. Created once per shop.
- */
-async function ensureCodFeeVariant(admin, rule, onlineStoreId) {
-  if (rule.codFeeVariantId) return;
-
-  const created = await gql(admin, PRODUCT_CREATE, {
-    product: {
-      title: "Cash on Delivery surcharge",
-      status: "ACTIVE",
-      productType: "Fee",
-      vendor: "fashionstudio-app",
-      descriptionHtml: "<p>Added automatically at checkout when Cash on Delivery is selected.</p>",
-      // Keep it out of storefront search and sitemaps.
-      metafields: [{ namespace: "seo", key: "hidden", type: "number_integer", value: "1" }],
-    },
-  });
-  assertNoUserErrors("productCreate", created.productCreate.userErrors);
-  const product = created.productCreate.product;
-  const variantId = product.variants.nodes[0].id;
-
-  const updated = await gql(admin, VARIANTS_UPDATE, {
-    productId: product.id,
-    variants: [
-      {
-        id: variantId,
-        price: "0.00",
-        taxable: false,
-        inventoryPolicy: "CONTINUE",
-        inventoryItem: { tracked: false, requiresShipping: false },
-      },
-    ],
-  });
-  assertNoUserErrors("productVariantsBulkUpdate", updated.productVariantsBulkUpdate.userErrors);
-
-  // Checkout can only add a variant that is available on the Online Store.
-  await publishToOnlineStore(admin, product.id, onlineStoreId);
-
-  rule.codFeeProductId = product.id;
-  rule.codFeeVariantId = variantId;
-}
-
 async function ensureCartTransform(admin, rule) {
   if (rule.cartTransformId) return;
   const data = await gql(admin, CART_TRANSFORM_CREATE, {
@@ -271,21 +252,12 @@ async function ensureCartTransform(admin, rule) {
 }
 
 /**
- * Persists the rule to MongoDB, then mirrors it to the
- * $app:shipping_cod_rules shop metafield read by the checkout extension and
- * the cart transform function.
+ * Pushes a rule to Shopify: makes sure the cart transform is registered, then
+ * writes the $app:shipping_cod_rules shop metafield read by the checkout
+ * extension and the cart transform function.
  */
-export async function saveRulesAndSync(admin, shop, input) {
-  const rule = await getOrCreateRule(shop);
-  rule.codPercentage = input.codPercentage;
-  rule.codKeyword = input.codKeyword;
-  rule.enabled = input.enabled;
-  rule.countryRates = input.countryRates;
-  await rule.validate();
-
-  const { shopId, onlineStoreId } = await getContext(admin);
-  await ensureCodFeeVariant(admin, rule, onlineStoreId);
-  await rule.save(); // persist the fee variant id even if a later step fails
+async function syncRuleToShopify(admin, rule) {
+  const { shopId } = await getContext(admin);
   await ensureCartTransform(admin, rule);
 
   const data = await gql(admin, METAFIELDS_SET, {
@@ -302,6 +274,31 @@ export async function saveRulesAndSync(admin, shop, input) {
   assertNoUserErrors("metafieldsSet", data.metafieldsSet.userErrors);
 
   rule.metafieldSyncedAt = new Date();
+  rule.metafieldHash = rule.configHash();
   await rule.save();
   return rule;
+}
+
+/** Saves the merchant's edits to MongoDB, then syncs them to Shopify. */
+export async function saveRulesAndSync(admin, shop, input) {
+  const rule = await getOrCreateRule(shop);
+  rule.codPercentage = input.codPercentage;
+  rule.codKeyword = input.codKeyword;
+  rule.enabled = input.enabled;
+  rule.countryRates = input.countryRates;
+  await rule.validate();
+  return syncRuleToShopify(admin, rule);
+}
+
+/**
+ * Called when the app opens. Syncs automatically when Shopify doesn't have the
+ * current MongoDB values yet: a new shop (defaults) or a document edited
+ * directly in MongoDB.
+ */
+export async function ensureRulesSynced(admin, shop) {
+  const rule = await getOrCreateRule(shop);
+  const needsSync = !rule.metafieldSyncedAt || rule.metafieldHash !== rule.configHash();
+  if (!needsSync) return { rule, synced: false };
+  await syncRuleToShopify(admin, rule);
+  return { rule, synced: true };
 }

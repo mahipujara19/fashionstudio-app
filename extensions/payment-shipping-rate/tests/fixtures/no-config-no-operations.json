@@ -18,30 +18,21 @@
         "lines": [
           {
             "id": "gid://shopify/CartLine/1",
-            "quantity": 2,
-            "cost": {
-              "subtotalAmount": {
-                "amount": "1500.0",
-                "currencyCode": "CAD"
-              }
-            },
-            "merchandise": {
-              "__typename": "ProductVariant",
-              "id": "gid://shopify/ProductVariant/1"
-            }
-          },
-          {
-            "id": "gid://shopify/CartLine/2",
             "quantity": 1,
             "cost": {
+              "amountPerQuantity": {
+                "amount": "107"
+              },
               "subtotalAmount": {
-                "amount": "0.0",
-                "currencyCode": "CAD"
+                "amount": "107"
               }
             },
             "merchandise": {
               "__typename": "ProductVariant",
-              "id": "gid://shopify/ProductVariant/999"
+              "id": "gid://shopify/ProductVariant/1",
+              "product": {
+                "title": "Bastrop 13.5oz Straight Selvedge Denim"
+              }
             }
           }
         ]

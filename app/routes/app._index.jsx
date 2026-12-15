@@ -3,10 +3,11 @@ import { useFetcher, useLoaderData } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
-import { connectMongo, getOrCreateRule, Product } from "../db.mongo.server";
-import { DEFAULT_COUNTRY_RATES, SUPPORTED_MARKETS } from "../markets";
+import { getOrCreateRule } from "../db.mongo.server";
+import { SUPPORTED_MARKETS } from "../markets";
 import {
-  createProduct,
+  ensureRulesSynced,
+  getProductSyncStatus,
   saveRulesAndSync,
   ShopifyUserError,
   syncAllProducts,
@@ -15,42 +16,36 @@ import {
 const CURRENCY_SYMBOL = { GBP: "£", INR: "₹", CAD: "$" };
 
 export const loader = async ({ request }) => {
-  const { session } = await authenticate.admin(request);
+  const { admin, session } = await authenticate.admin(request);
   const shop = session.shop;
-  await connectMongo();
-  const rule = await getOrCreateRule(shop);
 
-  const products = await Product.find({
-    shop,
-    ...(rule.codFeeProductId ? { shopifyId: { $ne: rule.codFeeProductId } } : {}),
-  })
-    .sort({ updatedAt: -1 })
-    .limit(100)
-    .lean();
+  // Push defaults / direct MongoDB edits to Shopify if it doesn't have them yet.
+  let rule;
+  let autoSync = { synced: false, error: null };
+  try {
+    const result = await ensureRulesSynced(admin, shop);
+    rule = result.rule;
+    autoSync.synced = result.synced;
+  } catch (error) {
+    console.error("[app._index] auto-sync failed", error);
+    rule = await getOrCreateRule(shop);
+    autoSync.error = error instanceof ShopifyUserError ? error.message : "Couldn't sync rules to Shopify";
+  }
+
+  const productSync = await getProductSyncStatus(admin, shop);
+  const config = rule.toConfig(); // stored values with defaults filled in
 
   return {
     rule: {
-      enabled: rule.enabled,
-      codPercentage: rule.codPercentage,
-      codKeyword: rule.codKeyword,
-      countryRates: {
-        GB: rule.countryRates?.GB ?? DEFAULT_COUNTRY_RATES.GB,
-        IN: rule.countryRates?.IN ?? DEFAULT_COUNTRY_RATES.IN,
-        CA: rule.countryRates?.CA ?? DEFAULT_COUNTRY_RATES.CA,
-      },
-      codFeeVariantId: rule.codFeeVariantId ?? null,
+      enabled: config.enabled,
+      codPercentage: config.codPercentage,
+      codKeyword: config.codKeyword,
+      countryRates: config.countryRates,
       cartTransformRegistered: Boolean(rule.cartTransformId),
       metafieldSyncedAt: rule.metafieldSyncedAt?.toISOString() ?? null,
     },
-    products: products.map((p) => ({
-      id: p.shopifyId,
-      title: p.title,
-      status: p.status,
-      price: p.price ?? "",
-      vendor: p.vendor ?? "",
-      source: p.source,
-      updatedAt: (p.shopifyUpdatedAt ?? p.updatedAt)?.toISOString?.() ?? null,
-    })),
+    autoSync,
+    productSync,
   };
 };
 
@@ -84,30 +79,6 @@ function parseRules(form) {
   };
 }
 
-function parseProduct(form) {
-  const errors = {};
-  const title = String(form.get("title") ?? "").trim();
-  if (!title) errors.title = "Title is required";
-  const price = String(form.get("price") ?? "").trim();
-  if (price && (!Number.isFinite(Number(price)) || Number(price) < 0)) {
-    errors.price = "Enter a valid price";
-  }
-  const status = form.get("status") === "DRAFT" ? "DRAFT" : "ACTIVE";
-  return {
-    errors,
-    values: {
-      title,
-      price: price || undefined,
-      status,
-      vendor: String(form.get("vendor") ?? "").trim() || undefined,
-      productType: String(form.get("productType") ?? "").trim() || undefined,
-      descriptionHtml: form.get("description")
-        ? `<p>${String(form.get("description")).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c])}</p>`
-        : undefined,
-    },
-  };
-}
-
 export const action = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
   const shop = session.shop;
@@ -120,17 +91,6 @@ export const action = async ({ request }) => {
       if (Object.keys(errors).length) return { ok: false, intent, errors };
       await saveRulesAndSync(admin, shop, values);
       return { ok: true, intent, message: "Shipping & COD rules saved and synced to checkout" };
-    }
-
-    if (intent === "createProduct") {
-      const { errors, values } = parseProduct(form);
-      if (Object.keys(errors).length) return { ok: false, intent, errors };
-      const product = await createProduct(admin, shop, values);
-      return {
-        ok: true,
-        intent,
-        message: product.published ? "Product created and published" : "Product created",
-      };
     }
 
     if (intent === "syncProducts") {
@@ -148,13 +108,10 @@ export const action = async ({ request }) => {
 
 /* ------------------------------------------------------------------ */
 
-const STATUS_TONE = { ACTIVE: "success", DRAFT: "neutral", ARCHIVED: "warning" };
-
 export default function Index() {
-  const { rule, products } = useLoaderData();
+  const { rule, autoSync, productSync } = useLoaderData();
   const shopify = useAppBridge();
   const rulesFetcher = useFetcher();
-  const productFetcher = useFetcher();
   const syncFetcher = useFetcher();
 
   const [rates, setRates] = useState(rule.countryRates);
@@ -162,23 +119,21 @@ export default function Index() {
   const [codKeyword, setCodKeyword] = useState(rule.codKeyword);
   const [enabled, setEnabled] = useState(rule.enabled);
 
-  const [product, setProduct] = useState({ title: "", price: "", vendor: "", status: "ACTIVE" });
+  useEffect(() => {
+    if (autoSync.synced) shopify.toast.show("Shipping & COD rules synced to checkout");
+  }, [autoSync.synced, shopify]);
 
   useEffect(() => {
-    for (const fetcher of [rulesFetcher, productFetcher, syncFetcher]) {
+    for (const fetcher of [rulesFetcher, syncFetcher]) {
       const data = fetcher.data;
       if (fetcher.state !== "idle" || !data) continue;
       if (data.ok) shopify.toast.show(data.message);
       else if (data.errors?.form) shopify.toast.show(data.errors.form, { isError: true });
     }
-    if (productFetcher.state === "idle" && productFetcher.data?.ok) {
-      setProduct({ title: "", price: "", vendor: "", status: "ACTIVE" });
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rulesFetcher.state, productFetcher.state, syncFetcher.state]);
+  }, [rulesFetcher.state, syncFetcher.state]);
 
   const rulesErrors = (!rulesFetcher.data?.ok && rulesFetcher.data?.errors) || {};
-  const productErrors = (!productFetcher.data?.ok && productFetcher.data?.errors) || {};
   const busy = (f) => f.state !== "idle";
 
   const saveRules = () =>
@@ -195,9 +150,6 @@ export default function Index() {
       { method: "POST" },
     );
 
-  const addProduct = () =>
-    productFetcher.submit({ intent: "createProduct", ...product }, { method: "POST" });
-
   const pct = Number(codPercentage) || 0;
 
   return (
@@ -210,6 +162,12 @@ export default function Index() {
       >
         Save rules
       </s-button>
+
+      {autoSync.error && (
+        <s-banner tone="critical" heading="Rules couldn't be synced to checkout">
+          {autoSync.error}. Click Save rules to try again.
+        </s-banner>
+      )}
 
       <s-section heading="Country base shipping rates">
         <s-paragraph>
@@ -269,79 +227,23 @@ export default function Index() {
       </s-section>
 
       <s-section heading="Products">
-        <s-stack direction="block" gap="base">
-          <s-grid gridTemplateColumns="2fr 1fr 1fr 1fr" gap="base" alignItems="end">
-            <s-text-field
-              label="Title"
-              value={product.title}
-              error={productErrors.title}
-              onInput={(e) => setProduct((p) => ({ ...p, title: e.currentTarget.value }))}
-            />
-            <s-number-field
-              label="Price"
-              value={product.price}
-              min={0}
-              step={0.01}
-              error={productErrors.price}
-              onInput={(e) => setProduct((p) => ({ ...p, price: e.currentTarget.value }))}
-            />
-            <s-text-field
-              label="Vendor"
-              value={product.vendor}
-              onInput={(e) => setProduct((p) => ({ ...p, vendor: e.currentTarget.value }))}
-            />
-            <s-select
-              label="Status"
-              value={product.status}
-              onChange={(e) => setProduct((p) => ({ ...p, status: e.currentTarget.value }))}
-            >
-              <s-option value="ACTIVE">Active (publish)</s-option>
-              <s-option value="DRAFT">Draft</s-option>
-            </s-select>
-          </s-grid>
-          <s-stack direction="inline" gap="base">
-            <s-button
-              variant="primary"
-              onClick={addProduct}
-              {...(busy(productFetcher) ? { loading: true } : {})}
-            >
-              Add product
-            </s-button>
-            <s-button
-              onClick={() => syncFetcher.submit({ intent: "syncProducts" }, { method: "POST" })}
-              {...(busy(syncFetcher) ? { loading: true } : {})}
-            >
-              Sync from Shopify
-            </s-button>
-          </s-stack>
-
-          {products.length === 0 ? (
-            <s-text color="subdued">
-              No products in MongoDB yet. Add one above or sync from Shopify.
-            </s-text>
+        <s-stack direction="inline" gap="base" alignItems="center">
+          {productSync.inSync ? (
+            <s-badge tone="success" icon="check-circle">
+              In sync · {productSync.shopify} products
+            </s-badge>
           ) : (
-            <s-table>
-              <s-table-header-row>
-                <s-table-header listSlot="primary">Product</s-table-header>
-                <s-table-header>Status</s-table-header>
-                <s-table-header format="currency">Price</s-table-header>
-                <s-table-header>Vendor</s-table-header>
-                <s-table-header>Source</s-table-header>
-              </s-table-header-row>
-              <s-table-body>
-                {products.map((p) => (
-                  <s-table-row key={p.id}>
-                    <s-table-cell>{p.title}</s-table-cell>
-                    <s-table-cell>
-                      <s-badge tone={STATUS_TONE[p.status] ?? "neutral"}>{p.status}</s-badge>
-                    </s-table-cell>
-                    <s-table-cell>{p.price}</s-table-cell>
-                    <s-table-cell>{p.vendor}</s-table-cell>
-                    <s-table-cell>{p.source}</s-table-cell>
-                  </s-table-row>
-                ))}
-              </s-table-body>
-            </s-table>
+            <>
+              <s-badge tone="warning">
+                Out of sync · Shopify {productSync.shopify}, app {productSync.mongo}
+              </s-badge>
+              <s-button
+                onClick={() => syncFetcher.submit({ intent: "syncProducts" }, { method: "POST" })}
+                {...(busy(syncFetcher) ? { loading: true } : {})}
+              >
+                Sync now
+              </s-button>
+            </>
           )}
         </s-stack>
       </s-section>
@@ -354,7 +256,6 @@ export default function Index() {
               ? `synced ${new Date(rule.metafieldSyncedAt).toLocaleString()}`
               : "not synced yet — save the rules"}
           </s-text>
-          <s-text>COD surcharge variant: {rule.codFeeVariantId ? "ready" : "created on first save"}</s-text>
           <s-text>
             Cart transform: {rule.cartTransformRegistered ? "registered" : "registered on first save"}
           </s-text>

@@ -47,7 +47,7 @@ api_version = "2026-10"
   # Mirrors products into MongoDB (HMAC-verified, X-Shopify-Webhook-Id idempotent).
   [[webhooks.subscriptions]]
   uri = "/webhooks/products"
-  topics = [ "products/create", "products/update" ]
+  topics = [ "products/create", "products/update", "products/delete" ]
 
 [events]
 api_version = "2026-10"

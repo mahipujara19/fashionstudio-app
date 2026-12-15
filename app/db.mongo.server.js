@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import mongoose from "mongoose";
 import { DEFAULT_COUNTRY_RATES, SUPPORTED_MARKETS } from "./markets";
 
@@ -81,27 +82,54 @@ const shippingCodRuleSchema = new mongoose.Schema(
     codFeeVariantId: String,
     cartTransformId: String,
     metafieldSyncedAt: Date,
+    // Fingerprint of the config last written to Shopify; a mismatch means the
+    // document was edited (in the app or directly in MongoDB) and needs a sync.
+    metafieldHash: String,
   },
   { timestamps: true },
 );
 
-/** The JSON written to the $app:shipping_cod_rules shop metafield. */
-shippingCodRuleSchema.methods.toMetafieldValue = function toMetafieldValue() {
+export const DEFAULT_RULE = {
+  enabled: true,
+  codPercentage: 3,
+  codKeyword: "Cash on Delivery",
+  countryRates: DEFAULT_COUNTRY_RATES,
+};
+
+const validNumber = (value, fallback, max = Infinity) => {
+  const n = Number(value);
+  return value !== null && value !== "" && Number.isFinite(n) && n >= 0 && n <= max ? n : fallback;
+};
+
+/**
+ * The effective config: stored values, with the default for any field that is
+ * missing, null or invalid (e.g. after a hand edit in MongoDB).
+ */
+shippingCodRuleSchema.methods.toConfig = function toConfig() {
   const countryRates = {};
   const countryCurrencies = {};
   for (const code of Object.keys(SUPPORTED_MARKETS)) {
-    countryRates[code] = Number(this.countryRates?.[code] ?? DEFAULT_COUNTRY_RATES[code]);
+    countryRates[code] = validNumber(this.countryRates?.[code], DEFAULT_COUNTRY_RATES[code]);
     countryCurrencies[code] = SUPPORTED_MARKETS[code].currency;
   }
+  const keyword = typeof this.codKeyword === "string" ? this.codKeyword.trim() : "";
   return {
-    enabled: this.enabled,
-    codPercentage: this.codPercentage,
-    codKeyword: this.codKeyword,
+    enabled: typeof this.enabled === "boolean" ? this.enabled : DEFAULT_RULE.enabled,
+    codPercentage: validNumber(this.codPercentage, DEFAULT_RULE.codPercentage, 100),
+    codKeyword: keyword || DEFAULT_RULE.codKeyword,
     countryRates,
     countryCurrencies,
     codFeeVariantId: this.codFeeVariantId ?? null,
-    updatedAt: new Date().toISOString(),
   };
+};
+
+shippingCodRuleSchema.methods.configHash = function configHash() {
+  return createHash("sha256").update(JSON.stringify(this.toConfig())).digest("hex");
+};
+
+/** The JSON written to the $app:shipping_cod_rules shop metafield. */
+shippingCodRuleSchema.methods.toMetafieldValue = function toMetafieldValue() {
+  return { ...this.toConfig(), updatedAt: new Date().toISOString() };
 };
 
 /* ------------------------------------------------------------------ */
@@ -128,7 +156,8 @@ export async function getOrCreateRule(shop) {
   return ShippingCodRule.findOneAndUpdate(
     { shop },
     { $setOnInsert: { shop } },
-    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
+    // timestamps: false so reading the rule doesn't bump updatedAt.
+    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true, timestamps: false },
   );
 }
 

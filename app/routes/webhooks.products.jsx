@@ -1,11 +1,17 @@
 import { authenticate } from "../shopify.server";
-import { claimWebhook, completeWebhook, releaseWebhook } from "../db.mongo.server";
+import {
+  claimWebhook,
+  completeWebhook,
+  Product,
+  releaseWebhook,
+  ShippingCodRule,
+} from "../db.mongo.server";
 import { fromWebhookPayload, upsertProduct } from "../shopify-sync.server";
 
-const HANDLED_TOPICS = new Set(["PRODUCTS_CREATE", "PRODUCTS_UPDATE"]);
+const HANDLED_TOPICS = new Set(["PRODUCTS_CREATE", "PRODUCTS_UPDATE", "PRODUCTS_DELETE"]);
 
 /**
- * products/create + products/update → MongoDB Product mirror.
+ * products/create + products/update + products/delete → MongoDB Product mirror.
  *
  * - HMAC: authenticate.webhook verifies X-Shopify-Hmac-Sha256 against the app
  *   secret and throws 401 on mismatch before any of this runs.
@@ -30,7 +36,18 @@ export const action = async ({ request }) => {
   }
 
   try {
-    await upsertProduct(shop, fromWebhookPayload(payload), "webhook");
+    if (topic === "PRODUCTS_DELETE") {
+      const shopifyId = `gid://shopify/Product/${payload.id}`;
+      await Product.deleteOne({ shop, shopifyId });
+      // If the COD surcharge product was deleted, forget it so the next app
+      // load recreates it (see ensureRulesSynced).
+      await ShippingCodRule.updateOne(
+        { shop, codFeeProductId: shopifyId },
+        { $unset: { codFeeProductId: 1, codFeeVariantId: 1 } },
+      );
+    } else {
+      await upsertProduct(shop, fromWebhookPayload(payload), "webhook");
+    }
     await completeWebhook(webhookId);
     return new Response(null, { status: 200 });
   } catch (error) {

@@ -30,30 +30,59 @@
         "lines": [
           {
             "id": "gid://shopify/CartLine/1",
-            "quantity": 2,
+            "quantity": 1,
             "cost": {
+              "amountPerQuantity": {
+                "amount": "500"
+              },
               "subtotalAmount": {
-                "amount": "1500.0",
-                "currencyCode": "INR"
+                "amount": "500"
               }
             },
             "merchandise": {
               "__typename": "ProductVariant",
-              "id": "gid://shopify/ProductVariant/1"
+              "id": "gid://shopify/ProductVariant/1",
+              "product": {
+                "title": "Cap"
+              }
             }
           },
           {
             "id": "gid://shopify/CartLine/2",
-            "quantity": 1,
+            "quantity": 2,
             "cost": {
+              "amountPerQuantity": {
+                "amount": "750"
+              },
               "subtotalAmount": {
-                "amount": "0.0",
-                "currencyCode": "INR"
+                "amount": "1500"
               }
             },
             "merchandise": {
               "__typename": "ProductVariant",
-              "id": "gid://shopify/ProductVariant/999"
+              "id": "gid://shopify/ProductVariant/2",
+              "product": {
+                "title": "Jacket"
+              }
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/3",
+            "quantity": 1,
+            "cost": {
+              "amountPerQuantity": {
+                "amount": "0"
+              },
+              "subtotalAmount": {
+                "amount": "0"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "id": "gid://shopify/ProductVariant/999",
+              "product": {
+                "title": "Cash on Delivery surcharge"
+              }
             }
           }
         ]
@@ -63,12 +92,24 @@
       "operations": [
         {
           "lineUpdate": {
-            "cartLineId": "gid://shopify/CartLine/2",
-            "title": "Cash on Delivery surcharge (3%)",
+            "cartLineId": "gid://shopify/CartLine/3",
             "price": {
               "adjustment": {
                 "fixedPricePerUnit": {
-                  "amount": 45
+                  "amount": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "lineUpdate": {
+            "cartLineId": "gid://shopify/CartLine/2",
+            "title": "Jacket (incl. 3% Cash on Delivery surcharge)",
+            "price": {
+              "adjustment": {
+                "fixedPricePerUnit": {
+                  "amount": 780
                 }
               }
             }
