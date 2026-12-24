@@ -13,9 +13,6 @@ query CartTransformRunInput {
     codSelected: attribute(key: "_cod_selected") {
       value
     }
-    codHeartbeat: attribute(key: "_cod_heartbeat") {
-      value
-    }
     lines {
       id
       quantity

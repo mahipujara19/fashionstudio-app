@@ -5,8 +5,6 @@ import { useEffect, useRef } from "preact/hooks";
 const RULES_KEY = "shipping_cod_rules";
 const COD_PAYMENT_TYPE = "paymentOnDelivery";
 const ATTR_SELECTED = "_cod_selected";
-const ATTR_AMOUNT = "_cod_surcharge_amount";
-const ATTR_HEARTBEAT = "_cod_heartbeat";
 
 export default async () => {
   render(<Extension />, document.body);
@@ -44,8 +42,6 @@ function readActiveDeliveryOption() {
 
 function Extension() {
   const rules = readRules();
-  // Market country from Localization: unlike shippingAddress it needs no
-  // protected-customer-data access, and it matches what the cart transform reads.
   const country =
     shopify.localization.country.value?.isoCode ??
     shopify.shippingAddress?.value?.countryCode;
@@ -77,9 +73,8 @@ function Extension() {
   const surchargeApplied =
     rulesActive && attributes.some((a) => a.key === ATTR_SELECTED && a.value === "true");
 
-  // Guard against the brief state where the attribute is set but the cart
-  // transform hasn't updated line prices yet — the back-out formula would
-  // produce a wrong subtotal for one render frame without this check.
+  // Back-out the surcharge from linesTotal when the cart transform has already
+  // applied it, so we display the original merchandise subtotal.
   const prevLinesTotal = useRef(linesTotal);
   const prevApplied = useRef(surchargeApplied);
   const justBecameApplied = surchargeApplied && !prevApplied.current;
@@ -95,7 +90,14 @@ function Extension() {
   );
   const surcharge = codActive ? round2((merchandiseSubtotal * percentage) / 100) : 0;
 
-  useCodCartSync({ codActive, surcharge, feeLine, attributes, instructions });
+  useCodCartSync({ codActive, attributes, instructions });
+
+  // Remove legacy fee lines if any
+  useEffect(() => {
+    if (feeLine && instructions.lines?.canRemoveCartLine) {
+      shopify.applyCartLinesChange({ type: "removeCartLine", id: feeLine.id, quantity: feeLine.quantity });
+    }
+  }, [feeLine, instructions]);
 
   if (!rulesActive) return null;
 
@@ -159,79 +161,26 @@ function Extension() {
 }
 
 /**
- * Keeps the _cod_selected / _cod_surcharge_amount cart attributes in step with
- * the payment choice. The `payment-shipping-rate` Cart Transform reads
- * _cod_selected and adds the surcharge to the largest product line.
+ * Keeps _cod_selected attribute in step with the payment choice.
+ * The Cart Transform reads it and adds the surcharge to the product price.
  */
 // @ts-ignore
-function useCodCartSync({ codActive, surcharge, feeLine, attributes, instructions }) {
-  const generationRef = useRef(0);
+function useCodCartSync({ codActive, attributes, instructions }) {
+  const timerRef = useRef(null);
 
   useEffect(() => {
-    const gen = ++generationRef.current;
+    if (timerRef.current) clearTimeout(timerRef.current);
 
-    // @ts-ignore
-    const attr = (key) => attributes.find((a) => a.key === key)?.value;
-    const amount = surcharge.toFixed(2);
-    const tasks = [];
-
-    if (instructions.attributes?.canUpdateAttributes) {
-      if (codActive) {
-        if (attr(ATTR_SELECTED) !== "true") {
-          tasks.push(() =>
-            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_SELECTED, value: "true" }),
-          );
-        }
-        if (attr(ATTR_AMOUNT) !== amount) {
-          tasks.push(() =>
-            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_AMOUNT, value: amount }),
-          );
-        }
-        if (!attr(ATTR_HEARTBEAT)) {
-          tasks.push(() =>
-            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_HEARTBEAT, value: "1" }),
-          );
-        }
-      } else {
-        // Only remove attributes that actually exist on the backend.
-        // Use updateAttribute to "" instead of removeAttribute to avoid
-        // "no attribute with specified key found" errors on stale state.
-        if (attr(ATTR_SELECTED) !== undefined) {
-          tasks.push(() =>
-            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_SELECTED, value: "" }),
-          );
-        }
-        if (attr(ATTR_AMOUNT) !== undefined) {
-          tasks.push(() =>
-            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_AMOUNT, value: "" }),
-          );
-        }
-        if (attr(ATTR_HEARTBEAT) !== undefined) {
-          tasks.push(() =>
-            shopify.applyAttributeChange({ type: "updateAttribute", key: ATTR_HEARTBEAT, value: "" }),
-          );
-        }
+    timerRef.current = setTimeout(() => {
+      if (instructions.attributes?.canUpdateAttributes) {
+        shopify.applyAttributeChange({
+          type: "updateAttribute",
+          key: ATTR_SELECTED,
+          value: codActive ? "true" : "",
+        });
       }
-    }
+    }, 100);
 
-    // Legacy: the surcharge used to be a separate product line. Remove any.
-    if (feeLine && instructions.lines.canRemoveCartLine) {
-      tasks.push(() =>
-        shopify.applyCartLinesChange({ type: "removeCartLine", id: feeLine.id, quantity: feeLine.quantity }),
-      );
-    }
-
-    if (tasks.length === 0) return;
-    (async () => {
-      for (const task of tasks) {
-        if (gen !== generationRef.current) return;
-        try {
-          const result = await task();
-          if (result?.type === "error") console.error("[cod-banner]", result.message);
-        } catch (error) {
-          console.error("[cod-banner]", error);
-        }
-      }
-    })();
-  }, [codActive, surcharge, feeLine, attributes, instructions]);
+    return () => { if (timerRef.current) clearTimeout(timerRef.current); };
+  }, [codActive, instructions]);
 }

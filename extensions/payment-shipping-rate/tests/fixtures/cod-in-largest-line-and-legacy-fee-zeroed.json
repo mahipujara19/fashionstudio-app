@@ -27,9 +27,6 @@
         "codSelected": {
           "value": "true"
         },
-        "codHeartbeat": {
-          "value": "1"
-        },
         "lines": [
           {
             "id": "gid://shopify/CartLine/1",

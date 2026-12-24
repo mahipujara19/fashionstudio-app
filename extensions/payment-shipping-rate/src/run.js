@@ -3,21 +3,10 @@
 /**
  * COD surcharge Cart Transform (Shopify Plus — lineUpdate price adjustments).
  *
- * Shopify Functions cannot change a shipping rate's price, and no Function
- * input exposes the selected payment method. So:
- *
- *  1. The checkout UI extension detects a `paymentOnDelivery` payment option
- *     and writes `_cod_selected = "true"` to cart attributes.
- *  2. This function adds `codPercentage` % of the merchandise subtotal to the
- *     largest product line (in the buyer's presentment currency) and labels
- *     that line "incl. N% COD surcharge".
- *
- * The surcharge rides on an existing product line rather than a separate fee
- * product, so it never depends on that product being published to the
- * buyer's sales channel / Market.
- *
- * Lines of the legacy fee product (config.codFeeVariantId), if any are still in
- * a cart, are priced at 0 so they never charge.
+ *  1. The checkout UI extension detects COD and writes `_cod_selected = "true"`
+ *     to cart attributes.
+ *  2. This function adds `codPercentage`% of the merchandise subtotal to the
+ *     largest product line and labels it "incl. N% COD surcharge".
  */
 
 /**
@@ -52,12 +41,12 @@ export function cartTransformRun(input) {
   const rules = input.shop.codRules?.jsonValue;
   if (!rules) return NO_CHANGES;
 
-  const legacyFeeId = rules.codFeeVariantId;
+  const feeVariantId = rules.codFeeVariantId;
   /** @param {Line} line */
   const isLegacyFee = (line) =>
-    Boolean(legacyFeeId) &&
+    Boolean(feeVariantId) &&
     line.merchandise.__typename === "ProductVariant" &&
-    line.merchandise.id === legacyFeeId;
+    line.merchandise.id === feeVariantId;
 
   /** @type {Operation[]} */
   const operations = input.cart.lines.filter(isLegacyFee).map((line) => ({
@@ -71,7 +60,6 @@ export function cartTransformRun(input) {
   const codActive =
     rules.enabled !== false &&
     input.cart.codSelected?.value === "true" &&
-    Boolean(input.cart.codHeartbeat?.value) &&
     Boolean(rules.countryRates && country in rules.countryRates);
 
   const productLines = input.cart.lines.filter(
@@ -87,7 +75,6 @@ export function cartTransformRun(input) {
     const surcharge = round2((subtotal * percentage) / 100);
 
     if (surcharge > 0) {
-      // Largest line, so the per-unit share stays small; prefer quantity 1 on ties.
       const target = productLines.reduce((best, line) => {
         const a = Number(line.cost.subtotalAmount.amount);
         const b = Number(best.cost.subtotalAmount.amount);
